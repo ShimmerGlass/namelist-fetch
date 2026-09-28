@@ -24,6 +24,7 @@ func run() error {
 	}
 
 	startServer()
+	startHass()
 
 	tick := time.Tick(cfgInterval)
 	for ; ; <-tick {

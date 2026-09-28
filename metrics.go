@@ -30,4 +30,16 @@ var (
 		Name: "namelistfetch_total_size",
 		Help: "Number of entries in output",
 	})
+
+	metricBlockingEnabled = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "namelistfetch_blocking_enabled",
+		Help: "1=Blocking enabled 0=Blocking disabled, target file is empty",
+	})
 )
+
+func boolToFloat(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}

@@ -17,6 +17,11 @@ const (
 	envListPrefix = "NLF_LIST_" // prefix, eg: NLF_LIST_
 	envInterval   = "NLF_INTERVAL"
 	envFormat     = "NLF_FORMAT"
+
+	envMQTTURL      = "NLF_MQTT_URL"
+	envMQTTUsername = "NLF_MQTT_USERNAME"
+	envMQTTPassword = "NLF_MQTT_PASSWORD"
+	envMQTTDeviceID = "NLF_MQTT_DEVICE_ID"
 )
 
 // config vars
@@ -27,6 +32,11 @@ var (
 	cfgBlocklists []listConfig
 	cfgInterval   time.Duration
 	cfgFormat     string
+
+	cfgMQTTURL      string
+	cfgMQTTUsername string
+	cfgMQTTPassword string
+	cfgMQTTDeviceID string
 )
 
 const (
@@ -74,10 +84,20 @@ func loadConfig() error {
 		cfgTempDir = "/tmp"
 	}
 
+	err = os.MkdirAll(cfgTempDir, 0o755)
+	if err != nil {
+		return fmt.Errorf("cannot create %s: %w", envTempDir, err)
+	}
+
 	if v := os.Getenv(envTargetFile); v != "" {
 		cfgTargetFile = os.Getenv(envTargetFile)
 	} else {
 		return fmt.Errorf("%s not set", envTargetFile)
+	}
+
+	err = loadMQTTConfig()
+	if err != nil {
+		return err
 	}
 
 	http.DefaultClient.Timeout = 30 * time.Second
@@ -90,14 +110,21 @@ func getLists() ([]listConfig, error) {
 
 	for _, ev := range os.Environ() {
 		k, listURL, _ := strings.Cut(ev, "=")
-		_, name, ok := strings.Cut(k, envListPrefix)
+		name, ok := strings.CutPrefix(k, envListPrefix)
 		if !ok {
 			continue
 		}
 
-		_, err := url.Parse(listURL)
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+			return nil, fmt.Errorf("%s: invalid list name %q", k, name)
+		}
+
+		u, err := url.Parse(listURL)
 		if err != nil {
 			return nil, fmt.Errorf("blocklist %q: invalid url: %w", name, err)
+		}
+		if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("blocklist %q: invalid url %q: expected an http or https url", name, listURL)
 		}
 
 		lists = append(lists, listConfig{
@@ -111,4 +138,29 @@ func getLists() ([]listConfig, error) {
 	}
 
 	return lists, nil
+}
+
+func loadMQTTConfig() error {
+	cfgMQTTURL = os.Getenv(envMQTTURL)
+	if cfgMQTTURL == "" {
+		return nil
+	}
+
+	u, err := url.Parse(cfgMQTTURL)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid %s %q: expected eg. tcp://host:1883", envMQTTURL, cfgMQTTURL)
+	}
+
+	cfgMQTTUsername = os.Getenv(envMQTTUsername)
+	cfgMQTTPassword = os.Getenv(envMQTTPassword)
+
+	cfgMQTTDeviceID = os.Getenv(envMQTTDeviceID)
+	if cfgMQTTDeviceID == "" {
+		cfgMQTTDeviceID = "default"
+	}
+	if strings.ContainsAny(cfgMQTTDeviceID, "/#+ ") {
+		return fmt.Errorf("invalid %s %q: must not contain '/', '#', '+' or spaces", envMQTTDeviceID, cfgMQTTDeviceID)
+	}
+
+	return nil
 }
