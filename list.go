@@ -11,8 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -37,25 +35,6 @@ var hostsNames = map[string]struct{}{
 	"ip6-allhosts":          {},
 }
 
-var (
-	// serializes writes to the target file, which happen from the reload loop and from hass commands
-	mergeMu sync.Mutex
-
-	// when set, the target file is written empty
-	blockingDisabled atomic.Bool
-)
-
-func blockingEnabled() bool {
-	return !blockingDisabled.Load()
-}
-
-// setBlocking enables or disables blocking and rewrites the target file accordingly.
-func setBlocking(enabled bool) error {
-	blockingDisabled.Store(!enabled)
-	slog.Info("blocking changed", "enabled", enabled)
-	return mergeLists()
-}
-
 func reloadLists() {
 	for _, list := range cfgBlocklists {
 		start := time.Now()
@@ -69,6 +48,14 @@ func reloadLists() {
 		} else {
 			metricListStatus.WithLabelValues(list.Name).Set(1)
 			metricListLastFetch.WithLabelValues(list.Name).SetToCurrentTime()
+		}
+
+		// of the cached file, which a failed fetch leaves in place
+		size, err := listSize(list)
+		if err != nil {
+			slog.Error("failed to count list", "name", list.Name, "err", err.Error())
+		} else {
+			metricListSize.WithLabelValues(list.Name).Set(float64(size))
 		}
 	}
 
@@ -256,7 +243,12 @@ func mergeLists() error {
 	mergeMu.Lock()
 	defer mergeMu.Unlock()
 
-	enabled := blockingEnabled()
+	return mergeLocked()
+}
+
+// mergeLocked writes the target file according to blockState. mergeMu must be held.
+func mergeLocked() error {
+	paused := pausedLocked()
 
 	targetPath := cfgTargetFile
 	targetPathTmp := targetPath + ".tmp"
@@ -273,15 +265,21 @@ func mergeLists() error {
 
 	bTargetTmp := bufio.NewWriter(targetTmp)
 	seen := map[string]struct{}{}
-	listSizes := map[string]int{}
+	missing := map[string]bool{}
 
-	if enabled {
-		for _, list := range cfgBlocklists {
-			size, err := mergeList(list, bTargetTmp, seen)
-			if err != nil {
-				return fmt.Errorf("list %q: %w", list.Name, err)
-			}
-			listSizes[list.Name] = size
+	for _, list := range cfgBlocklists {
+		// also of paused lists, their switch tells it
+		if _, err := os.Stat(filepath.Join(cfgTempDir, list.Name)); errors.Is(err, os.ErrNotExist) {
+			missing[list.Name] = true
+			continue
+		}
+		if !inForce(paused, list) {
+			continue
+		}
+
+		err := mergeList(list, bTargetTmp, seen)
+		if err != nil {
+			return fmt.Errorf("list %q: %w", list.Name, err)
 		}
 	}
 
@@ -300,26 +298,19 @@ func mergeLists() error {
 		return err
 	}
 
-	// list sizes are not computed when blocking is disabled, keep the previous values
-	if enabled {
-		metricListSize.Reset()
-		for name, size := range listSizes {
-			metricListSize.WithLabelValues(name).Set(float64(size))
-		}
-	}
+	missingLists = missing
+	setAppliedLocked(paused)
 	metricSize.Set(float64(len(seen)))
-	metricBlockingEnabled.Set(boolToFloat(enabled))
 
-	slog.Info("lists merged", "blocking", enabled, "size", len(seen))
+	slog.Info("lists merged", "blocking", !paused[switchBlocking], "size", len(seen))
 
 	return nil
 }
 
-// mergeList appends the entries of list not already in seen to to, and returns
-// the number of entries in list.
-func mergeList(list listConfig, to *bufio.Writer, seen map[string]struct{}) (int, error) {
-	inPath := filepath.Join(cfgTempDir, list.Name)
-	in, err := os.Open(inPath)
+// listSize returns the number of entries in the cached file of list, 0 if there
+// is none. It counts lines the way mergeList reads them.
+func listSize(list listConfig) (int, error) {
+	in, err := os.Open(filepath.Join(cfgTempDir, list.Name))
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
@@ -329,12 +320,32 @@ func mergeList(list listConfig, to *bufio.Writer, seen map[string]struct{}) (int
 
 	defer func() { _ = in.Close() }()
 
-	bin := newScanner(in)
 	size := 0
+	bin := newScanner(in)
+	for bin.Scan() {
+		size++
+	}
+
+	return size, bin.Err()
+}
+
+// mergeList appends the entries of list not already in seen to to.
+func mergeList(list listConfig, to *bufio.Writer, seen map[string]struct{}) error {
+	inPath := filepath.Join(cfgTempDir, list.Name)
+	in, err := os.Open(inPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = in.Close() }()
+
+	bin := newScanner(in)
 
 	for bin.Scan() {
 		line := bin.Text()
-		size++
 
 		// dedup on the name so that the same name with different addresses is only included once
 		key := line
@@ -349,14 +360,9 @@ func mergeList(list listConfig, to *bufio.Writer, seen map[string]struct{}) (int
 
 		err := writeLine(to, line)
 		if err != nil {
-			return 0, err
+			return err
 		}
 	}
 
-	err = bin.Err()
-	if err != nil {
-		return 0, err
-	}
-
-	return size, nil
+	return bin.Err()
 }

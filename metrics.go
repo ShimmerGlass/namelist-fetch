@@ -35,6 +35,11 @@ var (
 		Name: "namelistfetch_blocking_enabled",
 		Help: "1=Blocking enabled 0=Blocking disabled, target file is empty",
 	})
+
+	metricListEnabled = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "namelistfetch_list_enabled",
+		Help: "1=List is in the target file 0=List is left out or was never downloaded",
+	}, []string{"name"})
 )
 
 func boolToFloat(b bool) float64 {

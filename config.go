@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -17,6 +19,9 @@ const (
 	envListPrefix = "NLF_LIST_" // prefix, eg: NLF_LIST_
 	envInterval   = "NLF_INTERVAL"
 	envFormat     = "NLF_FORMAT"
+
+	envControlListenAddr = "NLF_CONTROL_LISTEN_ADDR"
+	envStateFile         = "NLF_STATE_FILE"
 
 	envMQTTURL      = "NLF_MQTT_URL"
 	envMQTTUsername = "NLF_MQTT_USERNAME"
@@ -32,6 +37,9 @@ var (
 	cfgBlocklists []listConfig
 	cfgInterval   time.Duration
 	cfgFormat     string
+
+	cfgControlListenAddr string
+	cfgStateFile         string // only set when the control API is enabled
 
 	cfgMQTTURL      string
 	cfgMQTTUsername string
@@ -95,9 +103,18 @@ func loadConfig() error {
 		return fmt.Errorf("%s not set", envTargetFile)
 	}
 
+	err = loadControlConfig()
+	if err != nil {
+		return err
+	}
+
 	err = loadMQTTConfig()
 	if err != nil {
 		return err
+	}
+
+	if cfgControlListenAddr != "" && cfgMQTTURL != "" {
+		return fmt.Errorf("%s and %s cannot both be set", envControlListenAddr, envMQTTURL)
 	}
 
 	http.DefaultClient.Timeout = 30 * time.Second
@@ -138,6 +155,55 @@ func getLists() ([]listConfig, error) {
 	}
 
 	return lists, nil
+}
+
+// loadControlConfig must be called after the lists are loaded.
+func loadControlConfig() error {
+	cfgStateFile = ""
+	cfgControlListenAddr = os.Getenv(envControlListenAddr)
+	if cfgControlListenAddr == "" {
+		return nil
+	}
+
+	cfgStateFile = os.Getenv(envStateFile)
+	if cfgStateFile == "" {
+		return fmt.Errorf("%s not set, required with %s", envStateFile, envControlListenAddr)
+	}
+
+	err := checkWritableDir(filepath.Dir(cfgStateFile))
+	if err != nil {
+		return fmt.Errorf("%s: cannot write in its directory: %w", envStateFile, err)
+	}
+
+	// each list is a switch of the control API
+	lists := map[string]string{}
+	for _, list := range cfgBlocklists {
+		name := listSwitch(list.Name)
+		if !switchNameRegexp.MatchString(name) {
+			return fmt.Errorf("list %q: switch name %q must be 1 to 32 of a-z 0-9 _ -", list.Name, name)
+		}
+		if other, ok := lists[name]; ok {
+			return fmt.Errorf("lists %q and %q have the same switch name %q", other, list.Name, name)
+		}
+		lists[name] = list.Name
+	}
+
+	return nil
+}
+
+// checkWritableDir creates path if missing and tries a write in it.
+func checkWritableDir(path string) error {
+	err := os.MkdirAll(path, 0o755)
+	if err != nil {
+		return err
+	}
+
+	f, err := os.CreateTemp(path, ".write-test-*")
+	if err != nil {
+		return err
+	}
+
+	return errors.Join(f.Close(), os.Remove(f.Name()))
 }
 
 func loadMQTTConfig() error {

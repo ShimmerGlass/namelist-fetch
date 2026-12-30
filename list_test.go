@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTransform(t *testing.T) {
@@ -74,17 +75,46 @@ func TestMergeListDedup(t *testing.T) {
 
 	out := &bytes.Buffer{}
 	w := bufio.NewWriter(out)
-	size, err := mergeList(list, w, map[string]struct{}{})
+	err := mergeList(list, w, map[string]struct{}{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = w.Flush()
 
-	if size != 3 {
-		t.Errorf("size = %d, want 3", size)
-	}
 	if want := "0.0.0.0 a.com\n0.0.0.0 b.com\n"; out.String() != want {
 		t.Errorf("got %q, want %q", out.String(), want)
+	}
+}
+
+func TestListSize(t *testing.T) {
+	cfgTempDir = t.TempDir()
+
+	tests := []struct {
+		name    string
+		content string
+		want    int
+	}{
+		{"empty", "", 0},
+		{"lines", "a.com\nb.com\n", 2},
+		{"no last newline", "a.com\nb.com", 2},
+		{"blank and duplicate lines", "a.com\n\na.com\n", 3},
+		{"larger than the buffer", strings.Repeat("a.com\n", 20000), 20000},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(cfgTempDir, "L"), []byte(tt.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got, err := listSize(listConfig{Name: "L"})
+			if err != nil || got != tt.want {
+				t.Errorf("got %d, %v, want %d", got, err, tt.want)
+			}
+		})
+	}
+
+	if got, err := listSize(listConfig{Name: "missing"}); err != nil || got != 0 {
+		t.Errorf("missing: got %d, %v", got, err)
 	}
 }
 
@@ -200,6 +230,11 @@ func TestGetLists(t *testing.T) {
 	}
 }
 
+func resetState() {
+	blockState, appliedPaused, retryAt = map[string]switchState{}, nil, time.Time{}
+	formerPaused, missingLists = nil, nil
+}
+
 func TestSetBlocking(t *testing.T) {
 	cfgTempDir = t.TempDir()
 	cfgTargetFile = filepath.Join(t.TempDir(), "out.txt")
@@ -207,7 +242,7 @@ func TestSetBlocking(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cfgTempDir, "L"), []byte("a.com\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { blockingDisabled.Store(false) })
+	t.Cleanup(resetState)
 
 	read := func() string {
 		b, err := os.ReadFile(cfgTargetFile)

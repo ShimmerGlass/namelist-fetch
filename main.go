@@ -23,13 +23,21 @@ func run() error {
 		return err
 	}
 
+	loadState()
 	startServer()
 	startHass()
 
 	tick := time.Tick(cfgInterval)
-	for ; ; <-tick {
+	reloadLists()
+
+	// started after the first reload, so that an order never merges a half filled cache
+	startControl()
+
+	for range tick {
 		reloadLists()
 	}
+
+	return nil
 }
 
 func startServer() {
