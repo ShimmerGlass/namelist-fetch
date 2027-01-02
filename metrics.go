@@ -21,6 +21,11 @@ var (
 		Help: "Last unix timestamp when the list was refreshed",
 	}, []string{"name"})
 
+	metricListChanged = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "namelistfetch_list_changed_unix",
+		Help: "Last unix timestamp when the content of the list changed",
+	}, []string{"name"})
+
 	metricListSize = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "namelistfetch_list_size",
 		Help: "Number of entries in list",

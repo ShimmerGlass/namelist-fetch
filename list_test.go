@@ -47,6 +47,36 @@ func TestTransform(t *testing.T) {
 	}
 }
 
+func TestTransformAdblock(t *testing.T) {
+	cfgFormat = formatNameOnly
+	in := strings.Join([]string{
+		"[Adblock Plus]",
+		"! Title: Some list",
+		"! pro",
+		"||Ads.example.com^",
+		"||track_1.example-2.com^ # inline comment",
+		"  ||spaces.example.com^\r",
+		"@@||allowed.example.com^",
+		"||options.example.com^$third-party",
+		"||ads*.example.com^",
+		"||path.example.com/ads^",
+		"||no-end.example.com",
+		"|https://start.example.com^",
+		"||^",
+		"||1.2.3.4^",
+		"0.0.0.0 hosts.example.com",
+	}, "\n")
+
+	out := &bytes.Buffer{}
+	if err := transform(strings.NewReader(in), out); err != nil {
+		t.Fatal(err)
+	}
+	want := "ads.example.com\ntrack_1.example-2.com\nspaces.example.com\nhosts.example.com\n"
+	if out.String() != want {
+		t.Errorf("got %q, want %q", out.String(), want)
+	}
+}
+
 type failingReader struct{ r *strings.Reader }
 
 func (f failingReader) Read(p []byte) (int, error) {
@@ -186,6 +216,75 @@ func TestLoadListETag(t *testing.T) {
 	want := []string{"", `"v1"`, "", ""}
 	if strings.Join(gotINM, ",") != strings.Join(want, ",") {
 		t.Errorf("If-None-Match = %q, want %q", gotINM, want)
+	}
+}
+
+// a list cached by a version that read lists differently is downloaded again
+func TestLoadListOldParser(t *testing.T) {
+	cfgTempDir = t.TempDir()
+	cfgFormat = formatNameOnly
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write([]byte("||a.com^\n"))
+	}))
+	defer srv.Close()
+
+	path := filepath.Join(cfgTempDir, "L")
+	for name, content := range map[string]string{path: "||a.com^\n", path + ".etag": formatNameOnly + "\n\"v1\""} {
+		if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := loadList(listConfig{Name: "L", URL: srv.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "a.com\n" {
+		t.Errorf("got %q, %v", b, err)
+	}
+}
+
+func TestListChanged(t *testing.T) {
+	cfgTempDir = t.TempDir()
+	cfgFormat = formatNameOnly
+
+	body := "# build 1\na.com\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body)) // no ETag: downloaded every time
+	}))
+	defer srv.Close()
+
+	list := listConfig{Name: "L", URL: srv.URL}
+	if _, ok := listChanged(list); ok {
+		t.Error("never downloaded: want no date")
+	}
+
+	if err := loadList(list); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(filepath.Join(cfgTempDir, "L"), old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	body = "# build 2\na.com\n"
+	if err := loadList(list); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := listChanged(list); !ok || !got.Equal(old) {
+		t.Errorf("only a comment changed: got %v, want %v", got, old)
+	}
+
+	body = "# build 3\nb.com\n"
+	if err := loadList(list); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := listChanged(list); !ok || !got.After(old) {
+		t.Errorf("content changed: got %v, want after %v", got, old)
 	}
 }
 

@@ -4,7 +4,10 @@ Fetch, refresh and combine namelist (pihole lists, adblocking etc) into a single
 
 Use pihole lists with other dns proxies such as [dnscrypt-proxy](https://github.com/DNSCrypt/dnscrypt-proxy).
 
-Lists can be in hosts format (`0.0.0.0 example.com`) or contain one domain per line.
+Lists can be in hosts format (`0.0.0.0 example.com`), contain one domain per line, or be DNS lists in adblock format (`||example.com^`).
+
+Of the adblock format only `||example.com^` is read. Exceptions (`@@`) and rules with options or wildcards are skipped. With `NLF_FORMAT: address_and_name`
+its subdomains are not blocked, a hosts file has no way to say it.
 
 ## Config
 
@@ -112,6 +115,7 @@ only available if enabled with `NLF_LISTEN_ADDR`.
 - `namelistfetch_list_status`: list last refresh status
 - `namelistfetch_list_reload_time_seconds`: time taken to refresh the list
 - `namelistfetch_list_last_fetch_unix`: last unix timestamp (seconds) when the list was last refreshed
+- `namelistfetch_list_changed_unix`: last unix timestamp (seconds) when the content of the list changed, to notice a list that is no longer updated
 - `namelistfetch_list_size`: number of entries in the list
 - `namelistfetch_total_size`: number of entries in the output file, after deduplication
 - `namelistfetch_blocking_enabled`: 1 if blocking is enabled, 0 if it was turned off

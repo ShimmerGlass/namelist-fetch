@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,9 @@ import (
 
 // address used in address_and_name format for lists that only contain names
 const defaultAddress = "0.0.0.0"
+
+// bumped when transform reads lists differently, so that cached lists are downloaded again
+const parserVersion = "2"
 
 // max line length accepted when reading lists
 const maxLineSize = 1024 * 1024
@@ -51,6 +55,9 @@ func reloadLists() {
 		}
 
 		// of the cached file, which a failed fetch leaves in place
+		if changed, ok := listChanged(list); ok {
+			metricListChanged.WithLabelValues(list.Name).Set(float64(changed.Unix()))
+		}
 		size, err := listSize(list)
 		if err != nil {
 			slog.Error("failed to count list", "name", list.Name, "err", err.Error())
@@ -122,32 +129,67 @@ func loadList(list listConfig) (err error) {
 		return err
 	}
 
+	// keep the cached file when only comments changed: its date is when the list last changed
+	same, err := sameContent(targetPathTmp, targetPath)
+	if err != nil {
+		return err
+	}
+
 	// drop the previous etag first so that it can never be associated with the new content
 	err = os.Remove(etagPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 
-	log.Debug("renaming", "from", targetPathTmp, "to", targetPath)
-	err = os.Rename(targetPathTmp, targetPath)
-	if err != nil {
-		return err
-	}
-
-	if etag := res.Header.Get("ETag"); etag != "" {
-		err = os.WriteFile(etagPath, []byte(cfgFormat+"\n"+etag), 0o644)
+	if !same {
+		log.Debug("renaming", "from", targetPathTmp, "to", targetPath)
+		err = os.Rename(targetPathTmp, targetPath)
 		if err != nil {
 			return err
 		}
 	}
 
-	log.Info("list updated")
+	if etag := res.Header.Get("ETag"); etag != "" {
+		err = os.WriteFile(etagPath, []byte(etagFormat()+"\n"+etag), 0o644)
+		if err != nil {
+			return err
+		}
+	}
+
+	if same {
+		log.Info("list did not change")
+	} else {
+		log.Info("list updated")
+	}
 
 	return nil
 }
 
+// sameContent tells whether both files exist and hold the same bytes.
+func sameContent(a, b string) (bool, error) {
+	ca, err := os.ReadFile(a)
+	if err != nil {
+		return false, err
+	}
+
+	cb, err := os.ReadFile(b)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	return bytes.Equal(ca, cb), nil
+}
+
+// etagFormat is what a cached list depends on besides its source.
+func etagFormat() string {
+	return cfgFormat + "/" + parserVersion
+}
+
 // readETag returns the etag to send for a list, or "" if the cached list
-// is missing or was written with a different format.
+// is missing or was written with a different format or by another parser.
 func readETag(etagPath, targetPath string) (string, error) {
 	_, err := os.Stat(targetPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -166,7 +208,7 @@ func readETag(etagPath, targetPath string) (string, error) {
 	}
 
 	format, etag, ok := strings.Cut(string(b), "\n")
-	if !ok || format != cfgFormat {
+	if !ok || format != etagFormat() {
 		return "", nil
 	}
 
@@ -188,12 +230,44 @@ func writeLine(out *bufio.Writer, line string) error {
 	return out.WriteByte('\n')
 }
 
+// adblockName reads a line in adblock format. ok is false if it is not one. name is
+// empty for what has no equivalent: comments, headers, exceptions, and rules other than
+// `||name^`.
+func adblockName(line string) (name string, ok bool) {
+	line = strings.TrimSpace(line)
+
+	switch {
+	case strings.HasPrefix(line, "!"), strings.HasPrefix(line, "["), strings.HasPrefix(line, "@@"):
+		return "", true
+	case !strings.HasPrefix(line, "|"):
+		return "", false
+	}
+
+	name, found := strings.CutPrefix(line, "||")
+	if !found {
+		return "", true
+	}
+	name, found = strings.CutSuffix(name, "^")
+	if !found || name == "" || strings.ContainsFunc(name, notInName) {
+		return "", true
+	}
+
+	return name, true
+}
+
+func notInName(r rune) bool {
+	return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune(".-_", r)
+}
+
 func transform(in io.Reader, out io.Writer) error {
 	bout := bufio.NewWriter(out)
 	bin := newScanner(in)
 
 	for bin.Scan() {
 		line, _, _ := strings.Cut(bin.Text(), "#")
+		if name, ok := adblockName(line); ok {
+			line = name
+		}
 		fields := strings.Fields(line)
 
 		var addr string
@@ -305,6 +379,17 @@ func mergeLocked() error {
 	slog.Info("lists merged", "blocking", !paused[switchBlocking], "size", len(seen))
 
 	return nil
+}
+
+// listChanged returns when the content of list last changed: the date of its cached
+// file, which survives a restart. ok is false if there is none.
+func listChanged(list listConfig) (changed time.Time, ok bool) {
+	info, err := os.Stat(filepath.Join(cfgTempDir, list.Name))
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	return info.ModTime(), true
 }
 
 // listSize returns the number of entries in the cached file of list, 0 if there
